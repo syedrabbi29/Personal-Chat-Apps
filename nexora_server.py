@@ -16,14 +16,12 @@ IMGBB_API_KEY = os.environ.get("IMGBB_API_KEY", "")
 DB_URL = "https://userbroadcastmanager-default-rtdb.firebaseio.com"
 USERS = "nexorausers"
 PORT = int(os.environ.get("PORT", "8080"))
-MISS_LIMIT = 100
-MISS_WINDOW = 60
 SCHEDULER_INTERVAL = 20
-RATE_LIMIT = 60
+RATE_LIMIT = 120
 RATE_WINDOW = 60
 CACHE_TTL = 60
 CHANNEL_MESSAGES = "messages"
-CHANNEL_MISS = "miss"
+CHANNEL_GAMES = "games"
 CHANNEL_NOTES = "notes"
 
 SCOPES = [
@@ -65,8 +63,6 @@ app.config["MAX_CONTENT_LENGTH"] = 14 * 1024 * 1024
 
 hits = defaultdict(deque)
 hits_lock = threading.Lock()
-miss_hits = defaultdict(deque)
-miss_lock = threading.Lock()
 cache = {}
 cache_lock = threading.Lock()
 
@@ -328,51 +324,54 @@ def upload():
     )
 
 
-@app.route("/miss", methods=["POST"])
-def miss():
-    sender_uid = verify_caller()
-    if not sender_uid:
+GAME_TEXT = {
+    "invite": ("🎲 {name} wants to play Ludo", "Tap to join the game"),
+    "accepted": ("🎲 {name} joined your Ludo game", "The game has started. Tap to play"),
+    "turn": ("🎲 Your turn in Ludo", "{name} made a move"),
+    "win": ("🏆 {name} won the Ludo game!", "Tap to see the result"),
+}
+game_last = {}
+
+
+@app.route("/game", methods=["POST"])
+def game():
+    uid = verify_caller()
+    if not uid:
         return jsonify(ok=False, error="unauthorized"), 401
+    if rate_limited(uid):
+        return jsonify(ok=False, error="rate_limited"), 429
 
     body = request.get_json(silent=True) or {}
-    text = str(body.get("text", "")).strip() or "I miss you 💗"
-    text = text[:140]
+    chat_id = str(body.get("chatId", "")).strip()
+    receiver = str(body.get("receiverUid", "")).strip()
+    kind = str(body.get("kind", "")).strip()
+    if kind not in GAME_TEXT or not receiver or receiver == uid:
+        return jsonify(ok=False, error="bad_request"), 400
+    if chat_id != "_".join(sorted([uid, receiver])):
+        return jsonify(ok=False, error="invalid_chat"), 403
+
+    if kind == "turn":
+        now = time.time()
+        key = (chat_id, receiver)
+        if now - game_last.get(key, 0) < 12:
+            return jsonify(ok=True, sent=False)
+        game_last[key] = now
 
     try:
-        partner = find_partner(sender_uid)
-        if not partner:
-            return jsonify(ok=False, error="Your partner has not joined yet."), 400
-
-        now = time.time()
-        with miss_lock:
-            q = miss_hits[sender_uid]
-            while q and now - q[0] > MISS_WINDOW:
-                q.popleft()
-            if len(q) >= MISS_LIMIT:
-                wait = max(1, math.ceil(MISS_WINDOW - (now - q[0])))
-                return jsonify(ok=False, error="rate_limited", retryAfter=wait), 429
-            q.append(now)
-            count = len(q)
-
-        ts = int(now * 1000)
-        db_post("misses", {"from": sender_uid, "to": partner, "text": text, "ts": ts})
-
-        sender_name = user_name(sender_uid, "Your love")
-        title = f"💗 {sender_name} misses you"
-        if count > 1:
-            title += f" ×{count}"
-        push_to(
-            partner,
-            title,
-            text,
-            {"type": "miss", "senderUid": sender_uid, "senderName": sender_name},
-            CHANNEL_MISS,
-            "miss",
+        name = user_name(uid, "Your love")
+        title, text = GAME_TEXT[kind]
+        sent = push_to(
+            receiver,
+            title.format(name=name),
+            text.format(name=name),
+            {"type": "game", "kind": kind, "chatId": chat_id, "senderUid": uid, "senderName": name},
+            CHANNEL_GAMES,
+            "game",
         )
     except Exception:
         return jsonify(ok=False, error="backend_error"), 502
 
-    return jsonify(ok=True)
+    return jsonify(ok=True, sent=sent)
 
 
 def deliver_note(author, note_id, note, now_ms):
